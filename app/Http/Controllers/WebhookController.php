@@ -56,6 +56,56 @@ class WebhookController extends Controller
         return response()->json(['message' => 'Webhook processed successfully'], 200);
     }
 
+    public function pakasirHandler(Request $request)
+    {
+        $payload = $request->all();
+
+        if (empty($payload)) {
+            $payload = json_decode($request->getContent(), true) ?: [];
+        }
+
+        $orderId = (string) ($payload['order_id'] ?? '');
+        $rawStatus = (string) ($payload['status'] ?? '');
+
+        if ($orderId === '' || $rawStatus === '') {
+            Log::warning('Pakasir Webhook: payload tidak lengkap', ['payload' => $payload]);
+
+            return response()->json(['message' => 'Invalid webhook payload'], 422);
+        }
+
+        $configuredProject = config('services.pakasir.project');
+        if ($configuredProject && !empty($payload['project']) && $payload['project'] !== $configuredProject) {
+            Log::warning('Pakasir Webhook: project mismatch', [
+                'received' => $payload['project'],
+                'expected' => $configuredProject,
+            ]);
+
+            return response()->json(['message' => 'Invalid project'], 403);
+        }
+
+        Log::info('Pakasir Webhook diterima', [
+            'order_id' => $orderId,
+            'status' => $rawStatus,
+            'amount' => $payload['amount'] ?? null,
+            'payment_method' => $payload['payment_method'] ?? null,
+        ]);
+
+        $paymentStatus = $this->paymentStatusFromPakasir($rawStatus);
+        $paymentMethod = (string) ($payload['payment_method'] ?? 'pakasir');
+
+        if (strpos($orderId, 'ORDER-') === 0) {
+            $customField1 = (string) ($payload['custom_field1'] ?? '');
+            $bookingIds = $this->bookingIdsFromPakasirOrderId($orderId, $customField1);
+            $this->updateBookingsByStatus($bookingIds, $paymentStatus);
+        } elseif (strpos($orderId, 'FNB-') === 0) {
+            $this->updateFnbOrderFromPakasir($orderId, $payload, $paymentStatus, $paymentMethod);
+        } else {
+            Log::warning('Pakasir Webhook: order_id tidak dikenali', ['order_id' => $orderId]);
+        }
+
+        return response()->json(['message' => 'Webhook processed successfully'], 200);
+    }
+
     public function snapBiDirectDebitHandler(Request $request, MidtransDirectDebitService $directDebit)
     {
         $payload = $request->all();
@@ -339,5 +389,99 @@ class WebhookController extends Controller
             ->map(fn ($id) => (int) $id)
             ->values()
             ->all();
+    }
+
+    private function paymentStatusFromPakasir(string $status): string
+    {
+        $normalized = strtolower(trim($status));
+
+        if (in_array($normalized, ['completed', 'success', 'paid', 'settlement'], true)) {
+            return 'paid';
+        }
+
+        if ($normalized === 'pending') {
+            return 'pending';
+        }
+
+        if (in_array($normalized, ['cancelled', 'canceled', 'failed', 'expired', 'expire', 'deny'], true)) {
+            return 'cancelled';
+        }
+
+        return 'pending';
+    }
+
+    private function bookingIdsFromPakasirOrderId(string $orderId, string $customField1 = ''): array
+    {
+        if (!empty($customField1)) {
+            $ids = collect(explode(',', $customField1))
+                ->map(fn ($id) => trim($id))
+                ->filter(fn ($id) => ctype_digit($id))
+                ->map(fn ($id) => (int) $id)
+                ->values()
+                ->all();
+
+            if (!empty($ids)) {
+                return $ids;
+            }
+        }
+
+        if (preg_match('/^ORDER-([0-9.,]+)/i', $orderId, $matches)) {
+            $clean = str_replace(',', '.', $matches[1]);
+
+            return collect(explode('.', $clean))
+                ->filter(fn ($id) => ctype_digit($id))
+                ->map(fn ($id) => (int) $id)
+                ->values()
+                ->all();
+        }
+
+        return [];
+    }
+
+    private function updateBookingsByStatus(array $bookingIds, string $paymentStatus): void
+    {
+        if (empty($bookingIds)) {
+            Log::warning('Pakasir Webhook: booking ID kosong');
+
+            return;
+        }
+
+        if ($paymentStatus === 'paid') {
+            Booking::whereIn('id', $bookingIds)->update(['status' => 'booked']); // 'booked' = paid, waiting admin confirmation
+        } elseif (in_array($paymentStatus, ['cancelled', 'failed', 'expired'], true)) {
+            Booking::whereIn('id', $bookingIds)->update(['status' => 'cancelled']);
+        } elseif ($paymentStatus === 'pending') {
+            Booking::whereIn('id', $bookingIds)
+                ->whereNotIn('status', ['booked', 'confirmed'])
+                ->update(['status' => 'pending']);
+        }
+    }
+
+    private function updateFnbOrderFromPakasir(string $orderId, array $payload, string $paymentStatus, string $paymentMethod): void
+    {
+        $order = FnbOrder::where('midtrans_order_id', $orderId)->first();
+
+        if (!$order) {
+            Log::warning('Pakasir Webhook: F&B order tidak ditemukan', ['order_id' => $orderId]);
+
+            return;
+        }
+
+        if ($order->status === 'paid' && $paymentStatus === 'pending') {
+            $paymentStatus = 'paid';
+        }
+
+        $updates = [
+            'status' => $paymentStatus,
+            'payment_method' => $paymentMethod ?: $order->payment_method,
+            'midtrans_payload' => $payload,
+        ];
+
+        if ($paymentStatus === 'paid' && !$order->paid_at) {
+            $updates['paid_at'] = now();
+            $this->reduceStockForOrder($order);
+        }
+
+        $order->update($updates);
     }
 }

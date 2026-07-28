@@ -19,6 +19,7 @@ return Application::configure(basePath: dirname(__DIR__))
         ]);
 
         $middleware->validateCsrfTokens(except: [
+            '/api/webhook/pakasir',
             '/api/webhook/midtrans',
             '/v1.0/debit/notify',
         ]);

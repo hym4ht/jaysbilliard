@@ -14,7 +14,8 @@ use App\Http\Controllers\StockController;
 use App\Http\Controllers\WebhookController;
 use App\Http\Controllers\AccountController;
 
-// Webhook Midtrans (No CSRF needed, see bootstrap/app.php)
+// Webhook Pakasir.com & Midtrans (No CSRF needed, see bootstrap/app.php)
+Route::post('/api/webhook/pakasir', [WebhookController::class, 'pakasirHandler']);
 Route::post('/api/webhook/midtrans', [WebhookController::class, 'midtransHandler']);
 
 // Public pages
